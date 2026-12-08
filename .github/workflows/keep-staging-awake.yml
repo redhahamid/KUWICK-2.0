@@ -1,0 +1,103 @@
+# KEEP THE STAGING DATABASE AWAKE (owner's request, 8 December 2026).
+#
+# Supabase pauses a free project after about a week without activity, and the
+# staging API then crashes on start. Every 3 days this runs ONE read-only
+# query (`SELECT count(*) FROM _prisma_migrations`, inside a read-only
+# transaction; that table has no clinic data and no row-level security) so the
+# project counts as active. It writes nothing, prints no data beyond a count,
+# and never touches the app role.
+#
+# If it fails, it opens (or comments on) one GitHub issue titled
+# "Staging keep-awake failed", so the owner gets a notification by email
+# beside GitHub's own email about the failed scheduled run.
+#
+# Cost: well under a minute of Actions time per run, about 10 runs a month.
+# Note: GitHub turns scheduled workflows off after 60 days with no commits in
+# a PUBLIC repository; it says so by email and "Enable workflow" turns it back on.
+
+name: Keep staging awake (every 3 days)
+
+on:
+  schedule:
+    # 02:17 UTC (10:17 Malaysia) on every third day of the month.
+    - cron: '17 2 */3 * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: keep-staging-awake
+  cancel-in-progress: false
+
+jobs:
+  ping:
+    name: One read-only query on the staging database
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Refuse to run without the secret
+        env:
+          HAS_DB_URL: ${{ secrets.SUPABASE_DATABASE_URL != '' }}
+        run: |
+          [ "$HAS_DB_URL" = "true" ] || { echo "::error::Repository secret SUPABASE_DATABASE_URL is not set."; exit 1; }
+
+      - name: Pin the Supabase pooler hostname to IPv4
+        # As in staging-checks.yml: runners have no routable IPv6.
+        env:
+          SUPABASE_DATABASE_URL: ${{ secrets.SUPABASE_DATABASE_URL }}
+        run: |
+          set +e
+          host="$(node -e 'process.stdout.write(new URL(process.env.SUPABASE_DATABASE_URL).hostname)')"
+          [ -n "$host" ] || { echo "::error::No hostname in SUPABASE_DATABASE_URL."; exit 1; }
+          ipv4s="$(node -e '
+            const dns = require("dns").promises;
+            const host = new URL(process.env.SUPABASE_DATABASE_URL).hostname;
+            (async () => {
+              for (let i = 0; i < 6; i++) {
+                try { const a = await dns.resolve4(host); if (a.length) { process.stdout.write(a.join(" ")); return; } } catch {}
+                try { const r = await dns.lookup(host, { family: 4, all: true }); if (r.length) { process.stdout.write(r.map((x) => x.address).join(" ")); return; } } catch {}
+                await new Promise((res) => setTimeout(res, 2000));
+              }
+              process.exit(3);
+            })();')"
+          [ -n "$ipv4s" ] || { echo "::error::'$host' has no IPv4 address from this runner."; exit 1; }
+          for ip in $ipv4s; do printf '%s %s\n' "$ip" "$host" | sudo tee -a /etc/hosts >/dev/null; done
+          echo "Pinned $host to $ipv4s"
+
+      - name: Read-only query
+        env:
+          SUPABASE_DATABASE_URL: ${{ secrets.SUPABASE_DATABASE_URL }}
+        run: |
+          # psql comes with the runner image; a paused project fails here.
+          export PGCONNECT_TIMEOUT=30
+          for attempt in 1 2 3; do
+            if count="$(psql "$SUPABASE_DATABASE_URL" -X -q -At -v ON_ERROR_STOP=1 \
+                 -c 'BEGIN READ ONLY' -c 'SELECT count(*) FROM _prisma_migrations' -c 'COMMIT' 2>/tmp/psql.err)"; then
+              echo "Staging database answered ($count migrations on record) at $(date -u +%FT%TZ)."
+              exit 0
+            fi
+            echo "Attempt $attempt failed: $(head -c 300 /tmp/psql.err)"
+            sleep 20
+          done
+          echo "::error::The staging database did not answer. It may be paused: resume it in the Supabase dashboard."
+          exit 1
+
+      - name: Tell the owner (one issue, commented on each further failure)
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="Staging keep-awake failed"
+          body="The every-3-days read-only query on the staging database failed at $(date -u +%FT%TZ) UTC: $RUN_URL
+
+          The Supabase project may be paused. Resume it in the Supabase dashboard, then run **Keep staging awake** by hand (Actions tab) to check. Close this issue once it passes."
+          number="$(gh api "repos/$REPO/issues?state=open&per_page=100" --jq ".[] | select(.title == \"$title\") | .number" | head -1)"
+          if [ -n "$number" ]; then
+            gh api "repos/$REPO/issues/$number/comments" -f body="$body" >/dev/null && echo "Commented on issue #$number."
+          else
+            gh api "repos/$REPO/issues" -f title="$title" -f body="$body" >/dev/null && echo "Opened an issue."
+          fi
