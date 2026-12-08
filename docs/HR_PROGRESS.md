@@ -6,6 +6,23 @@ Setiap kenyataan: `[D]` diperhatikan dalam kod atau DB, `[A]` andaian.
 
 ---
 
+## Batch 76 — 8 Disember 2026 — pastikan pangkalan data staging tidak tidur
+
+**Tiada migrasi.**
+
+- `[D]` Supabase (pelan percuma) dijeda lagi selepas seminggu tanpa aktiviti; API staging gagal
+  bermula. Pemilik menyambung semula projek.
+- `[D]` Aliran kerja baharu `keep-staging-awake.yml`: setiap 3 hari (02:17 UTC) satu pertanyaan
+  baca-sahaja (`SELECT count(*) FROM _prisma_migrations` dalam transaksi READ ONLY). Jika gagal,
+  ia membuka (atau mengulas) satu isu GitHub "Staging keep-awake failed".
+- `[D]` Ujian: larian pertama gagal kerana pangkalan data baru bermula (14:49:58 UTC) dan isu #3
+  dibuka seperti dirancang; larian kedua lulus (172 migrasi). Isu #3 ditutup.
+- `[D]` Semakan kesihatan staging: pangkalan data, peranan aplikasi, 172/172 migrasi, data masih
+  ada, API /health 200 (build `8aae709`), laman web 200.
+- `[A]` Supabase mengira pertanyaan pangkalan data sebagai aktiviti; sahkan selepas 7 hari pertama.
+
+---
+
 ## Batch 75 — 5 November 2026 — lima pembaikan dari panduan Payroll A–Z; semakan lokum
 
 **Tiada migrasi.**
